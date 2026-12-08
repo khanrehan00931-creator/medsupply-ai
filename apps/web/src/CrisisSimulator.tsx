@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { calculateCrisisMetrics } from "@medsupply/contracts";
 import type { CrisisMetrics, CrisisScenario, CrisisSimulationResult, SupplyPlanResponse } from "@medsupply/contracts";
+import { apiUrl } from "./api.js";
 import { DecisionIntelligencePanel } from "./DecisionIntelligencePanel.js";
 import { ProcurementIntelligencePanel } from "./ProcurementIntelligencePanel.js";
 
@@ -53,7 +54,7 @@ export function CrisisSimulator({ baselinePlan }: { baselinePlan: SupplyPlanResp
     setError(null);
     try {
       const modeQuery = baselinePlan.datasetMode === "competition" ? "?mode=competition" : "";
-      const response = await fetch(`/api/v1/supply/crisis/simulate${modeQuery}`, {
+      const response = await fetch(apiUrl(`/api/v1/supply/crisis/simulate${modeQuery}`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(scenario)

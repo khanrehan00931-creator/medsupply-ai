@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { InventoryAssessment, SupplyPlan, SupplyPlanResponse } from "@medsupply/contracts";
+import { apiUrl } from "./api.js";
 import { CrisisSimulator } from "./CrisisSimulator.js";
 import { DecisionIntelligencePanel } from "./DecisionIntelligencePanel.js";
 import { ForecastValidationPanel } from "./ForecastValidationPanel.js";
@@ -90,7 +91,7 @@ export function DashboardView() {
   useEffect(() => {
     let active = true;
     const query = datasetMode === "competition" ? "?mode=competition" : "";
-    fetch(`/api/v1/supply/plan${query}`)
+    fetch(apiUrl(`/api/v1/supply/plan${query}`))
       .then((response) => {
         if (!response.ok) throw new Error("The supply plan could not be loaded.");
         return response.json() as Promise<SupplyPlanResponse>;

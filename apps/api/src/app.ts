@@ -9,6 +9,46 @@ import { createProcurementIntelligence } from "./domain/procurementIntelligence.
 import { createSupplyPlan } from "./domain/supplyPlan.js";
 
 export const app = express();
+
+function parseAllowedOrigins(rawOrigins: string | undefined): Set<string> {
+  return new Set(
+    (rawOrigins ?? "")
+      .split(",")
+      .map((origin) => origin.trim().replace(/\/+$/, ""))
+      .filter(Boolean)
+  );
+}
+
+app.use((request, response, next) => {
+  const originHeader = request.headers.origin;
+  if (!originHeader) {
+    if (request.method === "OPTIONS") {
+      response.status(204).end();
+      return;
+    }
+    next();
+    return;
+  }
+
+  const requestOrigin = originHeader.trim().replace(/\/+$/, "");
+  const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGIN);
+  const isAllowed = allowedOrigins.has(requestOrigin);
+
+  if (isAllowed) {
+    response.setHeader("Access-Control-Allow-Origin", requestOrigin);
+    response.setHeader("Vary", "Origin");
+    response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  }
+
+  if (request.method === "OPTIONS") {
+    response.status(isAllowed ? 204 : 403).end();
+    return;
+  }
+
+  next();
+});
+
 app.use(express.json());
 
 app.get("/api/health", (_request, response) => {
