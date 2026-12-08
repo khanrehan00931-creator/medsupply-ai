@@ -1,0 +1,18 @@
+{
+  "name": "medsupply-ai",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c green,blue \"npm:dev --workspace @medsupply/api\" \"npm:dev --workspace @medsupply/web\"",
+    "build": "npm run build --workspace @medsupply/api && npm run build --workspace @medsupply/web",
+    "test": "npm run test --workspace @medsupply/api",
+    "check": "npm run test && npm run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
