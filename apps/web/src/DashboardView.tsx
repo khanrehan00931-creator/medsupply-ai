@@ -1,9 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
-import type { InventoryAssessment, SupplyPlan, SupplyPlanResponse } from "@medsupply/contracts";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { ExpiryTransferOpportunity, InventoryAssessment, SupplyPlanResponse } from "@medsupply/contracts";
 import { apiUrl } from "./api.js";
 import { CrisisSimulator } from "./CrisisSimulator.js";
 import { DecisionIntelligencePanel } from "./DecisionIntelligencePanel.js";
 import { ForecastValidationPanel } from "./ForecastValidationPanel.js";
+import { formatCost, formatDays, formatExpiryDays, formatUnits, shortDate } from "./formatters.js";
 import { ProcurementIntelligencePanel } from "./ProcurementIntelligencePanel.js";
 
 type IconName = "grid" | "alert" | "expiry" | "chart" | "facility" | "transfer" | "procurement" | "refresh" | "plus" | "crisis";
@@ -32,36 +33,12 @@ const navItems: Array<{ label: string; icon: IconName; href: string }> = [
   { label: "Crisis Simulator", icon: "crisis", href: "#crisis" }
 ];
 
-const numberFormat = new Intl.NumberFormat("en-US");
-const costFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const chart = { width: 760, height: 258, left: 58, right: 18, top: 20, bottom: 42 };
+const expiryRiskPriority = { critical: 0, high: 1, medium: 2, low: 3 };
 type DatasetMode = SupplyPlanResponse["datasetMode"];
-
-function formatUnits(value: number): string {
-  return numberFormat.format(value);
-}
-
-function formatDays(value: number | null): string {
-  return value === null ? "No stockout projected" : `${value.toFixed(1)} days`;
-}
-
-function formatExpiryDays(value: number): string {
-  if (value < 0) return `Expired ${Math.abs(value)} days ago`;
-  if (value === 0) return "Expires today";
-  return `${value} days`;
-}
-
-function shortDate(value: string | null): string {
-  if (!value) return "No date";
-  return new Date(`${value}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
-}
 
 function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{icons[name]}</svg>;
-}
-
-function selectedAssessment(plan: SupplyPlan, facilityId: string, medicineId: string): InventoryAssessment | undefined {
-  return plan.assessments.find((item) => item.facilityId === facilityId && item.medicineId === medicineId);
 }
 
 function chartX(index: number, total: number): number {
@@ -123,7 +100,101 @@ export function DashboardView() {
     setRefreshKey((key) => key + 1);
   }
 
-  if (!plan || plan.datasetMode !== datasetMode) {
+  const planDerived = useMemo(() => {
+    if (!plan) return null;
+    const stockoutAlerts = plan.assessments
+      .filter((item) => item.stockoutRisk)
+      .sort((left, right) => (left.predictedDaysToStockout ?? Infinity) - (right.predictedDaysToStockout ?? Infinity));
+    const batchExpiryRows = [...plan.batchExpiryAssessments].sort((left, right) =>
+      expiryRiskPriority[left.riskLevel] - expiryRiskPriority[right.riskLevel]
+      || left.daysRemaining - right.daysRemaining
+      || right.unitsAtRisk - left.unitsAtRisk
+    );
+    let atRiskBatchCount = 0;
+    for (const batch of batchExpiryRows) {
+      if (batch.unitsAtRisk > 0) atRiskBatchCount += 1;
+    }
+
+    const facilitiesById = new Map(plan.facilities.map((facility) => [facility.id, facility]));
+    const medicinesById = new Map(plan.medicines.map((medicine) => [medicine.id, medicine]));
+    const assessmentsByKey = new Map<string, InventoryAssessment>();
+    const assessmentsByMedicine = new Map<string, InventoryAssessment[]>();
+    let expiryUnits = 0;
+    for (const item of plan.assessments) {
+      assessmentsByKey.set(`${item.facilityId}:${item.medicineId}`, item);
+      let list = assessmentsByMedicine.get(item.medicineId);
+      if (!list) {
+        list = [];
+        assessmentsByMedicine.set(item.medicineId, list);
+      }
+      list.push(item);
+      expiryUnits += item.expiryRiskUnits;
+    }
+    for (const list of assessmentsByMedicine.values()) {
+      list.sort((left, right) => left.facilityName.localeCompare(right.facilityName));
+    }
+
+    const opportunityByBatchKey = new Map<string, ExpiryTransferOpportunity>();
+    for (const opportunity of plan.expiryTransferOpportunities) {
+      for (const allocation of opportunity.batchAllocations) {
+        const key = `${opportunity.fromFacilityId}:${opportunity.medicineId}:${allocation.batchId}`;
+        if (!opportunityByBatchKey.has(key)) opportunityByBatchKey.set(key, opportunity);
+      }
+    }
+
+    const transferUnits = plan.transfers.reduce((sum, item) => sum + item.units, 0);
+    const procurementSpend = plan.procurementIntelligence.reduce((sum, item) => sum + (item.estimatedCost ?? 0), 0);
+
+    return {
+      stockoutAlerts,
+      batchExpiryRows,
+      atRiskBatchCount,
+      facilitiesById,
+      medicinesById,
+      assessmentsByKey,
+      assessmentsByMedicine,
+      opportunityByBatchKey,
+      expiryUnits,
+      transferUnits,
+      procurementSpend
+    };
+  }, [plan]);
+
+  const selectionDerived = useMemo(() => {
+    if (!planDerived) return null;
+    const selected = planDerived.assessmentsByKey.get(`${selectedFacilityId}:${selectedMedicineId}`);
+    const selectedMedicine = planDerived.medicinesById.get(selectedMedicineId);
+    const selectedMedicineAssessments = planDerived.assessmentsByMedicine.get(selectedMedicineId) ?? [];
+    const medicineScale = selectedMedicineAssessments.reduce(
+      (max, row) => Math.max(max, row.onHandUnits, row.reorderPointUnits),
+      1
+    );
+    const history = selected?.history ?? [];
+    const forecast = selected?.forecast ?? [];
+    const timelineLength = Math.max(2, history.length + forecast.length);
+    const chartMax = Math.max(1, ...history.map((point) => point.units), ...forecast.map((point) => point.units)) * 1.2;
+    const historyPoints = pointsFor(history.map((point) => point.units), chartMax, timelineLength);
+    const forecastValues = [...(history.length > 0 ? [history[history.length - 1].units] : []), ...forecast.map((point) => point.units)];
+    const forecastPoints = pointsFor(forecastValues, chartMax, timelineLength, Math.max(0, history.length - 1));
+    const stockoutMarkerIndex = selected?.predictedDaysToStockout !== null && selected?.predictedDaysToStockout !== undefined
+      ? Math.max(0, Math.min(timelineLength - 1, history.length - 1 + selected.predictedDaysToStockout))
+      : null;
+    return {
+      selected,
+      selectedMedicine,
+      selectedMedicineAssessments,
+      medicineScale,
+      history,
+      forecast,
+      timelineLength,
+      chartMax,
+      historyPoints,
+      forecastPoints,
+      stockoutMarkerIndex
+    };
+  }, [planDerived, selectedFacilityId, selectedMedicineId]);
+
+  if (!plan || !planDerived || !selectionDerived || plan.datasetMode !== datasetMode) {
     return (
       <main className="app-loading">
         <div className="app-brand-mark"><Icon name="plus" size={21} /></div>
@@ -139,39 +210,32 @@ export function DashboardView() {
     );
   }
 
-  const stockoutAlerts = plan.assessments
-    .filter((item) => item.stockoutRisk)
-    .sort((left, right) => (left.predictedDaysToStockout ?? Infinity) - (right.predictedDaysToStockout ?? Infinity));
-  const expiryRiskPriority = { critical: 0, high: 1, medium: 2, low: 3 };
-  const batchExpiryRows = [...plan.batchExpiryAssessments].sort((left, right) =>
-    expiryRiskPriority[left.riskLevel] - expiryRiskPriority[right.riskLevel]
-    || left.daysRemaining - right.daysRemaining
-    || right.unitsAtRisk - left.unitsAtRisk
-  );
-  const selected = selectedAssessment(plan, selectedFacilityId, selectedMedicineId);
-  const selectedMedicine = plan.medicines.find((medicine) => medicine.id === selectedMedicineId);
-  const selectedMedicineAssessments = plan.assessments
-    .filter((item) => item.medicineId === selectedMedicineId)
-    .sort((left, right) => left.facilityName.localeCompare(right.facilityName));
-  const donors = selectedMedicineAssessments
-    .filter((item) => item.transferableSurplusUnits > 0)
-    .sort((left, right) => right.transferableSurplusUnits - left.transferableSurplusUnits);
-  const expiryUnits = plan.assessments.reduce((sum, item) => sum + item.expiryRiskUnits, 0);
-  const transferUnits = plan.transfers.reduce((sum, item) => sum + item.units, 0);
-  const procurementSpend = plan.procurementIntelligence.reduce((sum, item) => sum + (item.estimatedCost ?? 0), 0);
-  const history = selected?.history ?? [];
-  const forecast = selected?.forecast ?? [];
-  const timelineLength = Math.max(2, history.length + forecast.length);
-  const chartMax = Math.max(1, ...history.map((point) => point.units), ...forecast.map((point) => point.units)) * 1.2;
-  const historyPoints = pointsFor(history.map((point) => point.units), chartMax, timelineLength);
-  const forecastValues = [...(history.length > 0 ? [history[history.length - 1].units] : []), ...forecast.map((point) => point.units)];
-  const forecastPoints = pointsFor(forecastValues, chartMax, timelineLength, Math.max(0, history.length - 1));
-  const stockoutMarkerIndex = selected?.predictedDaysToStockout !== null && selected?.predictedDaysToStockout !== undefined
-    ? Math.max(0, Math.min(timelineLength - 1, history.length - 1 + selected.predictedDaysToStockout))
-    : null;
+  const {
+    stockoutAlerts,
+    batchExpiryRows,
+    atRiskBatchCount,
+    facilitiesById,
+    opportunityByBatchKey,
+    expiryUnits,
+    transferUnits,
+    procurementSpend
+  } = planDerived;
+  const {
+    selected,
+    selectedMedicine,
+    selectedMedicineAssessments,
+    medicineScale,
+    history,
+    timelineLength,
+    chartMax,
+    historyPoints,
+    forecastPoints,
+    stockoutMarkerIndex
+  } = selectionDerived;
 
   return (
     <div className="app-frame">
+      <a className="app-skip-link" href="#overview">Skip to main content</a>
       <aside className="app-sidebar" aria-label="Primary navigation">
         <a className="app-brand" href="#overview" onClick={() => setActiveNav("Overview")}>
           <span className="app-brand-mark"><Icon name="plus" size={20} /></span>
@@ -181,7 +245,7 @@ export function DashboardView() {
         <span className="app-nav-caption">WORKSPACE</span>
         <nav className="app-nav">
           {navItems.map((item) => (
-            <a key={item.label} href={item.href} title={item.label} aria-current={activeNav === item.label ? "page" : undefined} className={activeNav === item.label ? "app-nav-link active" : "app-nav-link"} onClick={() => setActiveNav(item.label)}>
+            <a key={item.label} href={item.href} title={item.label} aria-current={activeNav === item.label ? "location" : undefined} className={activeNav === item.label ? "app-nav-link active" : "app-nav-link"} onClick={() => setActiveNav(item.label)}>
               <Icon name={item.icon} size={17} /><span>{item.label}</span>
             </a>
           ))}
@@ -204,10 +268,10 @@ export function DashboardView() {
         </header>
 
         <nav className="app-mobile-nav" aria-label="Dashboard sections">
-          {navItems.map((item) => <a key={item.label} href={item.href} title={item.label} aria-label={item.label} aria-current={activeNav === item.label ? "page" : undefined} className={activeNav === item.label ? "active" : ""} onClick={() => setActiveNav(item.label)}><Icon name={item.icon} size={17} /><span>{item.label}</span></a>)}
+          {navItems.map((item) => <a key={item.label} href={item.href} title={item.label} aria-current={activeNav === item.label ? "location" : undefined} className={activeNav === item.label ? "active" : ""} onClick={() => setActiveNav(item.label)}><Icon name={item.icon} size={17} /><span>{item.label}</span></a>)}
         </nav>
 
-        <main className="app-content" id="overview">
+        <main className="app-content" id="overview" tabIndex={-1}>
           <div className="app-page-heading">
             <div><span className="app-kicker">NETWORK INTELLIGENCE / OVERVIEW</span><h1>Supply overview</h1><p>Predictive inventory signals and recommended actions across {plan.facilities.length} facilities.</p></div>
             <div className="app-updated"><span>LAST CALCULATED</span><strong>{new Date(plan.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</strong><span>{plan.historyDays}-day consumption window</span></div>
@@ -226,7 +290,7 @@ export function DashboardView() {
 
           {datasetMode === "competition" && <section className="app-panel app-competition-panel" aria-labelledby="competition-inventory-heading">
             <div className="app-panel-heading"><div><span className="app-kicker">EXACT CHALLENGE STARTING INVENTORY · SYNTHETIC</span><h2 id="competition-inventory-heading">Competition inventory</h2></div><span className="app-count-tag">{plan.facilities.length} facilities · {plan.assessments.length} positions</span></div>
-            <div className="app-table-scroll"><table className="app-facility-table app-competition-table"><thead><tr><th>Facility</th><th>Medicine</th><th>On hand</th><th>Forecast / day</th><th>Predicted stockout</th><th>Expiry exposure</th></tr></thead><tbody>
+            <div className="app-table-scroll"><table className="app-facility-table app-competition-table"><thead><tr><th scope="col">Facility</th><th scope="col">Medicine</th><th scope="col">On hand</th><th scope="col">Forecast / day</th><th scope="col">Predicted stockout</th><th scope="col">Expiry exposure</th></tr></thead><tbody>
               {plan.assessments.map((item) => <tr key={item.inventoryId}><td><strong>{item.facilityName}</strong></td><td>{item.medicineName}</td><td><strong>{formatUnits(item.onHandUnits)} units</strong></td><td>{item.forecastDailyDemand.toFixed(2)} units</td><td className={item.stockoutRisk ? "text-critical" : ""}>{formatDays(item.predictedDaysToStockout)}</td><td>{formatUnits(item.expiryRiskUnits)} units{item.nearestExpiryDate ? ` · ${shortDate(item.nearestExpiryDate)}` : ""}</td></tr>)}
             </tbody></table></div>
             <div className="app-panel-foot">Synthetic daily consumption and lot expiry are generated deterministically for this mode. Values are planner outputs, not real patient or facility data.</div>
@@ -236,7 +300,7 @@ export function DashboardView() {
             <article className="app-stat-card"><div className="app-stat-top"><span>Stockout alerts</span><span className="app-stat-icon coral"><Icon name="alert" /></span></div><strong className="app-stat-value">{stockoutAlerts.length}<small> locations</small></strong><span className="app-stat-note">Forecast below supplier lead time</span></article>
             <article className="app-stat-card"><div className="app-stat-top"><span>Expiry exposure</span><span className="app-stat-icon gold"><Icon name="expiry" /></span></div><strong className="app-stat-value">{formatUnits(expiryUnits)}<small> units</small></strong><span className="app-stat-note">Expected unsold before expiry</span></article>
             <article className="app-stat-card"><div className="app-stat-top"><span>Transfer opportunity</span><span className="app-stat-icon teal"><Icon name="transfer" /></span></div><strong className="app-stat-value">{formatUnits(transferUnits)}<small> units</small></strong><span className="app-stat-note">{plan.transfers.length} route-feasible proposals</span></article>
-            <article className="app-stat-card"><div className="app-stat-top"><span>Procurement estimate</span><span className="app-stat-icon blue"><Icon name="procurement" /></span></div><strong className="app-stat-value">{costFormat.format(procurementSpend)}<small> sim. cost</small></strong><span className="app-stat-note">Net of proposed redistribution</span></article>
+            <article className="app-stat-card"><div className="app-stat-top"><span>Procurement estimate</span><span className="app-stat-icon blue"><Icon name="procurement" /></span></div><strong className="app-stat-value">{formatCost(procurementSpend)}<small> sim. cost</small></strong><span className="app-stat-note">Net of proposed redistribution</span></article>
           </section>
 
           <div className="app-dashboard-grid">
@@ -269,21 +333,17 @@ export function DashboardView() {
 
               <section className="app-panel" id="facilities" aria-labelledby="facility-heading">
                 <div className="app-panel-heading"><div><span className="app-kicker">DISTRIBUTION NETWORK / {selectedMedicine?.category.toUpperCase()}</span><h2 id="facility-heading">Facility comparison</h2></div><span className="app-count-tag">{selectedMedicineAssessments.length} sites</span></div>
-                <div className="app-table-scroll"><table className="app-facility-table"><thead><tr><th>Facility</th><th>Available stock / reorder point</th><th>Forecast</th><th>Stockout</th><th>Signal</th></tr></thead><tbody>
-                  {selectedMedicineAssessments.map((item) => { const scale = Math.max(1, ...selectedMedicineAssessments.map((row) => Math.max(row.onHandUnits, row.reorderPointUnits))); const stockWidth = Math.min(100, item.onHandUnits / scale * 100); const reorderWidth = Math.min(100, item.reorderPointUnits / scale * 100); return <tr key={item.inventoryId} className={item.facilityId === selectedFacilityId ? "is-selected" : ""}><td><strong>{item.facilityName}</strong><small>{plan.facilities.find((facility) => facility.id === item.facilityId)?.region}</small></td><td><div className="app-stock-bar"><span className={item.stockoutRisk ? "low-stock" : ""} style={{ width: `${stockWidth}%` }} /><i style={{ left: `${reorderWidth}%` }} /></div><small>{formatUnits(item.onHandUnits)} on hand <b>·</b> {formatUnits(item.reorderPointUnits)} reorder</small></td><td>{item.forecastDailyDemand.toFixed(2)}<small> units/day</small></td><td className={item.stockoutRisk ? "text-critical" : ""}>{formatDays(item.predictedDaysToStockout)}</td><td><span className={`app-status-tag ${item.transferableSurplusUnits > 0 ? "tag-surplus" : item.stockoutRisk ? "tag-risk" : "tag-stable"}`}>{item.transferableSurplusUnits > 0 ? "Donor" : item.stockoutRisk ? "Shortage" : "In range"}</span></td></tr>; })}
+                <div className="app-table-scroll"><table className="app-facility-table"><thead><tr><th scope="col">Facility</th><th scope="col">Available stock / reorder point</th><th scope="col">Forecast</th><th scope="col">Stockout</th><th scope="col">Signal</th></tr></thead><tbody>
+                  {selectedMedicineAssessments.map((item) => { const stockWidth = Math.min(100, item.onHandUnits / medicineScale * 100); const reorderWidth = Math.min(100, item.reorderPointUnits / medicineScale * 100); return <tr key={item.inventoryId} className={item.facilityId === selectedFacilityId ? "is-selected" : ""}><td><strong>{item.facilityName}</strong><small>{facilitiesById.get(item.facilityId)?.region}</small></td><td><div className="app-stock-bar"><span className={item.stockoutRisk ? "low-stock" : ""} style={{ width: `${stockWidth}%` }} /><i style={{ left: `${reorderWidth}%` }} /></div><small>{formatUnits(item.onHandUnits)} on hand <b>·</b> {formatUnits(item.reorderPointUnits)} reorder</small></td><td>{item.forecastDailyDemand.toFixed(2)}<small> units/day</small></td><td className={item.stockoutRisk ? "text-critical" : ""}>{formatDays(item.predictedDaysToStockout)}</td><td><span className={`app-status-tag ${item.transferableSurplusUnits > 0 ? "tag-surplus" : item.stockoutRisk ? "tag-risk" : "tag-stable"}`}>{item.transferableSurplusUnits > 0 ? "Donor" : item.stockoutRisk ? "Shortage" : "In range"}</span></td></tr>; })}
                 </tbody></table></div>
                 <div className="app-panel-foot">The marker on each bar is the calculated reorder point. Stock is forecast against the selected facility’s recent consumption.</div>
               </section>
 
               <section className="app-panel" id="expiry" aria-labelledby="expiry-heading">
-                <div className="app-panel-heading"><div><span className="app-kicker">BATCH-LEVEL · FEFO DEMAND PROJECTION</span><h2 id="expiry-heading">Expiry Intelligence</h2></div><span className="app-count-tag">{batchExpiryRows.filter((batch) => batch.unitsAtRisk > 0).length} at-risk · {batchExpiryRows.length} batches</span></div>
-                {batchExpiryRows.length === 0 ? <div className="app-empty">No inventory batches are recorded in this plan.</div> : <div className="app-expiry-table-scroll"><table className="app-expiry-table"><thead><tr><th>Facility / medicine / batch</th><th>Quantity</th><th>Expiry / days left</th><th>Expected use</th><th>Units at risk</th><th>Risk</th><th>Recommended action / calculation</th></tr></thead><tbody>
+                <div className="app-panel-heading"><div><span className="app-kicker">BATCH-LEVEL · FEFO DEMAND PROJECTION</span><h2 id="expiry-heading">Expiry Intelligence</h2></div><span className="app-count-tag">{atRiskBatchCount} at-risk · {batchExpiryRows.length} batches</span></div>
+                {batchExpiryRows.length === 0 ? <div className="app-empty">No inventory batches are recorded in this plan.</div> : <div className="app-expiry-table-scroll"><table className="app-expiry-table"><thead><tr><th scope="col">Facility / medicine / batch</th><th scope="col">Quantity</th><th scope="col">Expiry / days left</th><th scope="col">Expected use</th><th scope="col">Units at risk</th><th scope="col">Risk</th><th scope="col">Recommended action / calculation</th></tr></thead><tbody>
                   {batchExpiryRows.map((batch) => {
-                    const opportunity = plan.expiryTransferOpportunities.find((item) =>
-                      item.fromFacilityId === batch.facilityId
-                      && item.medicineId === batch.medicineId
-                      && item.batchAllocations.some((allocation) => allocation.batchId === batch.batchId)
-                    );
+                    const opportunity = opportunityByBatchKey.get(`${batch.facilityId}:${batch.medicineId}:${batch.batchId}`);
                     return <tr key={`${batch.inventoryId}:${batch.batchId}`}>
                       <td><strong>{batch.facilityName}</strong><small>{batch.medicineName}</small><small className="batch-id">{batch.batchId}</small></td>
                       <td>{formatUnits(batch.currentQuantity)} units</td>

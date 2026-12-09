@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { calculateCrisisMetrics } from "@medsupply/contracts";
 import type { CrisisMetrics, CrisisScenario, CrisisSimulationResult, SupplyPlanResponse } from "@medsupply/contracts";
 import { apiUrl } from "./api.js";
 import { DecisionIntelligencePanel } from "./DecisionIntelligencePanel.js";
+import { formatCost, formatUnits } from "./formatters.js";
 import { ProcurementIntelligencePanel } from "./ProcurementIntelligencePanel.js";
 
 const initialScenario: CrisisScenario = {
@@ -21,14 +22,7 @@ const metricLabels: Array<{ key: keyof CrisisMetrics; label: string }> = [
   { key: "emergencyProcurementUnits", label: "Emergency procurement units" }
 ];
 
-const numberFormat = new Intl.NumberFormat("en-US");
-const costFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-function formatUnits(value: number): string {
-  return numberFormat.format(value);
-}
-
-function formatScenarioLabel(scenario: CrisisScenario, plan: SupplyPlanResponse): string {
+function formatScenarioLabel(scenario: CrisisScenario, facilitiesById: ReadonlyMap<string, string>): string {
   const parts: string[] = [];
   if (scenario.demandIncreasePercent > 0) parts.push(`demand +${scenario.demandIncreasePercent}%`);
   if (scenario.supplierDelayDays > 0) parts.push(`supplier delay +${scenario.supplierDelayDays}d`);
@@ -36,18 +30,29 @@ function formatScenarioLabel(scenario: CrisisScenario, plan: SupplyPlanResponse)
   if (scenario.transportDisruption === "delayed") parts.push("transport delayed (+3d)");
   if (scenario.transportDisruption === "blocked") parts.push("transport blocked");
   if (scenario.closedFacilityId) {
-    const facilityName = plan.facilities.find((item) => item.id === scenario.closedFacilityId)?.name ?? scenario.closedFacilityId;
+    const facilityName = facilitiesById.get(scenario.closedFacilityId) ?? scenario.closedFacilityId;
     parts.push(`${facilityName} closed`);
   }
   return parts.length > 0 ? parts.join(", ") : "baseline conditions";
 }
 
-export function CrisisSimulator({ baselinePlan }: { baselinePlan: SupplyPlanResponse }) {
+export const CrisisSimulator = memo(function CrisisSimulator({ baselinePlan }: { baselinePlan: SupplyPlanResponse }) {
   const [scenario, setScenario] = useState<CrisisScenario>({ ...initialScenario });
   const [result, setResult] = useState<CrisisSimulationResult | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const baseline = result?.baseline ?? calculateCrisisMetrics(baselinePlan);
+  const baseline = useMemo(
+    () => result?.baseline ?? calculateCrisisMetrics(baselinePlan),
+    [result, baselinePlan]
+  );
+  const facilitiesById = useMemo(
+    () => new Map(baselinePlan.facilities.map((facility) => [facility.id, facility.name])),
+    [baselinePlan.facilities]
+  );
+  const scenarioLabel = useMemo(
+    () => (result ? formatScenarioLabel(result.scenario, facilitiesById) : undefined),
+    [result, facilitiesById]
+  );
 
   async function runSimulation() {
     setRunning(true);
@@ -151,7 +156,7 @@ export function CrisisSimulator({ baselinePlan }: { baselinePlan: SupplyPlanResp
                   <span>
                     {item.facilityName}
                     {item.selectedSupplier
-                      ? ` · ${item.selectedSupplier.leadTimeDays}d lead (${item.selectedSupplier.deliveryRisk}) · ${costFormat.format(item.estimatedCost ?? 0)} sim. cost`
+                      ? ` · ${item.selectedSupplier.leadTimeDays}d lead (${item.selectedSupplier.deliveryRisk}) · ${formatCost(item.estimatedCost ?? 0)} sim. cost`
                       : item.fallbackSupplier
                         ? ` · contingency: ${item.fallbackSupplier.supplierName} (${formatUnits(item.fallbackSupplier.purchaseQuantity)} units)`
                         : ""}
@@ -166,15 +171,15 @@ export function CrisisSimulator({ baselinePlan }: { baselinePlan: SupplyPlanResp
             key={`crisis-procurement-${result.generatedAt}`}
             decisions={result.procurementIntelligence}
             variant="crisis"
-            scenarioLabel={formatScenarioLabel(result.scenario, baselinePlan)}
+            scenarioLabel={scenarioLabel}
           />
           <DecisionIntelligencePanel
             decisions={result.decisionBriefs}
             variant="crisis"
-            scenarioLabel={formatScenarioLabel(result.scenario, baselinePlan)}
+            scenarioLabel={scenarioLabel}
           />
         </> : <p className="crisis-empty">Select scenario conditions and run the simulation to calculate the before-and-after impact.</p>}
       </div>
     </section>
   );
-}
+});

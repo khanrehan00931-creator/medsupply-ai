@@ -17,6 +17,7 @@ const MIN_SHELF_LIFE_AT_DELIVERY_DAYS = 7;
 interface ProjectedPosition {
   record: InventoryRecord;
   availableFromDays: Map<string, number>;
+  totalBeforeRisk?: number;
 }
 
 interface SupplierOptionDraft {
@@ -51,8 +52,8 @@ function roundMoney(value: number): number {
 }
 
 function projectedPosition(
-  data: SyntheticSupplyData,
-  plan: SupplyPlan,
+  confirmedTransfers: NonNullable<SyntheticSupplyData["confirmedIncomingTransfers"]>,
+  medicineTransfers: SupplyPlan["transfers"],
   record: InventoryRecord,
   now: Date,
   options: { includeInboundTransfers: boolean; includeConfirmedIncoming: boolean }
@@ -61,8 +62,7 @@ function projectedPosition(
   const availableFromDays = new Map(record.batches.map((batch) => [batch.id, 0]));
   let onHandUnits = record.onHandUnits;
 
-  for (const transfer of plan.transfers) {
-    if (transfer.medicineId !== record.medicineId) continue;
+  for (const transfer of medicineTransfers) {
     if (transfer.fromFacilityId === record.facilityId) {
       for (const allocation of transfer.batchAllocations) {
         const batch = batches.get(allocation.batchId);
@@ -88,8 +88,7 @@ function projectedPosition(
   }
 
   if (options.includeConfirmedIncoming) {
-    for (const confirmed of data.confirmedIncomingTransfers ?? []) {
-      if (confirmed.facilityId !== record.facilityId || confirmed.medicineId !== record.medicineId) continue;
+    for (const confirmed of confirmedTransfers) {
       const arrivalDays = daysUntilDate(confirmed.expectedArrivalDate, now);
       for (const batch of confirmed.batches) {
         const id = `confirmed-${confirmed.id}-${batch.id}`;
@@ -107,15 +106,32 @@ function projectedPosition(
 }
 
 function confirmedIncomingByDelivery(
-  data: SyntheticSupplyData,
-  record: InventoryRecord,
+  confirmedTransfers: NonNullable<SyntheticSupplyData["confirmedIncomingTransfers"]>,
   deliveryDate: string
 ): number {
-  return (data.confirmedIncomingTransfers ?? [])
-    .filter((transfer) => transfer.facilityId === record.facilityId
-      && transfer.medicineId === record.medicineId
-      && transfer.expectedArrivalDate <= deliveryDate)
-    .reduce((sum, transfer) => sum + transfer.batches.reduce((batchSum, batch) => batchSum + batch.quantity, 0), 0);
+  let total = 0;
+  for (const transfer of confirmedTransfers) {
+    if (transfer.expectedArrivalDate > deliveryDate) continue;
+    for (const batch of transfer.batches) total += batch.quantity;
+  }
+  return total;
+}
+
+function confirmedIncomingForOffer(
+  confirmedTransfers: NonNullable<SyntheticSupplyData["confirmedIncomingTransfers"]>,
+  offerHorizonDate: string,
+  predictedDaysToStockout: number | null,
+  offerLeadTimeDays: number,
+  now: Date
+): number {
+  const mustBeatImmediateStockout = predictedDaysToStockout !== null && offerLeadTimeDays < predictedDaysToStockout;
+  let total = 0;
+  for (const transfer of confirmedTransfers) {
+    if (transfer.expectedArrivalDate > offerHorizonDate) continue;
+    if (mustBeatImmediateStockout && daysUntilDate(transfer.expectedArrivalDate, now) >= predictedDaysToStockout) continue;
+    for (const batch of transfer.batches) total += batch.quantity;
+  }
+  return total;
 }
 
 function confirmedIncomingHorizonDays(record: InventoryRecord, offers: SupplierCatalogOffer[]): number {
@@ -123,12 +139,17 @@ function confirmedIncomingHorizonDays(record: InventoryRecord, offers: SupplierC
   return Math.max(record.leadTimeDays, maxOfferLeadTime);
 }
 
-function safeTransferUnits(plan: SupplyPlan, record: InventoryRecord): { inbound: number; outbound: number } {
-  const related = plan.transfers.filter((transfer) => transfer.medicineId === record.medicineId);
-  return {
-    inbound: related.filter((transfer) => transfer.toFacilityId === record.facilityId).reduce((sum, transfer) => sum + transfer.units, 0),
-    outbound: related.filter((transfer) => transfer.fromFacilityId === record.facilityId).reduce((sum, transfer) => sum + transfer.units, 0)
-  };
+function safeTransferUnits(
+  medicineTransfers: SupplyPlan["transfers"],
+  facilityId: string
+): { inbound: number; outbound: number } {
+  let inbound = 0;
+  let outbound = 0;
+  for (const transfer of medicineTransfers) {
+    if (transfer.toFacilityId === facilityId) inbound += transfer.units;
+    if (transfer.fromFacilityId === facilityId) outbound += transfer.units;
+  }
+  return { inbound, outbound };
 }
 
 function evaluateOffer(
@@ -158,9 +179,12 @@ function evaluateOffer(
   let expiryUnitsAtRisk = 0;
   let exclusionReason: string | null = null;
 
+  const effectiveMoq = Math.max(offer.minimumOrderQuantity, position.record.packSize);
   if (purchaseQuantity <= 0) exclusionReason = "No purchase quantity is required for this supplier lead time.";
-  else if (offer.minimumOrderQuantity > purchaseQuantity) {
-    exclusionReason = `Supplier MOQ is ${offer.minimumOrderQuantity} units; quantity will not be rounded up from ${purchaseQuantity}.`;
+  else if (effectiveMoq > purchaseQuantity) {
+    exclusionReason = offer.minimumOrderQuantity >= position.record.packSize
+      ? `Supplier MOQ is ${offer.minimumOrderQuantity} units; quantity will not be rounded up from ${purchaseQuantity}.`
+      : `Pack size minimum is ${position.record.packSize} units (supplier MOQ ${offer.minimumOrderQuantity}); quantity will not be rounded up from ${purchaseQuantity}.`;
   } else if (offer.availableUnits < purchaseQuantity) {
     exclusionReason = `Supplier has ${offer.availableUnits} units available, below the ${purchaseQuantity}-unit requirement.`;
   } else if (offer.shelfLifeDays <= MIN_SHELF_LIFE_AT_DELIVERY_DAYS) {
@@ -172,12 +196,15 @@ function evaluateOffer(
       quantity: purchaseQuantity,
       expiryDate: utcDay(now, offer.leadTimeDays + offer.shelfLifeDays)
     };
-    const before = calculateBatchExpiryAssessments(
-      position.record,
-      assessment.forecastDailyDemand,
-      now,
-      position.availableFromDays
-    );
+    if (position.totalBeforeRisk === undefined) {
+      const before = calculateBatchExpiryAssessments(
+        position.record,
+        assessment.forecastDailyDemand,
+        now,
+        position.availableFromDays
+      );
+      position.totalBeforeRisk = before.reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
+    }
     const afterRecord: InventoryRecord = {
       ...position.record,
       onHandUnits: position.record.onHandUnits + purchaseQuantity,
@@ -188,7 +215,7 @@ function evaluateOffer(
     const after = calculateBatchExpiryAssessments(afterRecord, assessment.forecastDailyDemand, now, afterAvailability);
     const addedBatch = after.find((batch) => batch.batchId === purchaseBatchId);
     const addedBatchRisk = addedBatch?.unitsAtRisk ?? purchaseQuantity;
-    const totalBeforeRisk = before.reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
+    const totalBeforeRisk = position.totalBeforeRisk;
     const totalAfterRisk = after.reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
     const netPositionRiskIncrease = Math.max(0, totalAfterRisk - totalBeforeRisk);
     expiryUnitsAtRisk = Math.max(addedBatchRisk, netPositionRiskIncrease);
@@ -282,13 +309,56 @@ export function createProcurementIntelligence(
   now: Date,
   options?: { crisisSummary?: string }
 ): ProcurementIntelligenceItem[] {
+  const inventoryById = new Map(data.inventory.map((item) => [item.id, item]));
+  const offersByMedicine = new Map<string, SupplierCatalogOffer[]>();
+  for (const offer of supplierCatalog) {
+    let list = offersByMedicine.get(offer.medicineId);
+    if (!list) {
+      list = [];
+      offersByMedicine.set(offer.medicineId, list);
+    }
+    list.push(offer);
+  }
+  const procurementByKey = new Map<string, SupplyPlan["procurement"][number]>();
+  for (const item of plan.procurement) {
+    procurementByKey.set(`${item.medicineId}:${item.facilityName}`, item);
+  }
+  const transfersByMedicine = new Map<string, SupplyPlan["transfers"]>();
+  for (const transfer of plan.transfers) {
+    let list = transfersByMedicine.get(transfer.medicineId);
+    if (!list) {
+      list = [];
+      transfersByMedicine.set(transfer.medicineId, list);
+    }
+    list.push(transfer);
+  }
+  const confirmedByPair = new Map<string, NonNullable<SyntheticSupplyData["confirmedIncomingTransfers"]>>();
+  for (const confirmed of data.confirmedIncomingTransfers ?? []) {
+    const key = `${confirmed.facilityId}:${confirmed.medicineId}`;
+    let list = confirmedByPair.get(key);
+    if (!list) {
+      list = [];
+      confirmedByPair.set(key, list);
+    }
+    list.push(confirmed);
+  }
+
   return plan.assessments.flatMap((assessment) => {
-    const record = data.inventory.find((item) => item.id === assessment.inventoryId);
+    const record = inventoryById.get(assessment.inventoryId);
     if (!record) return [];
-    const usableStock = calculateCurrentUsableStock(record, assessment.forecastDailyDemand, now);
-    const transferVolumes = safeTransferUnits(plan, record);
+    const medicineTransfers = transfersByMedicine.get(record.medicineId) ?? [];
+    const transferVolumes = safeTransferUnits(medicineTransfers, record.facilityId);
     const safeTransferCoverageUnits = transferVolumes.inbound;
-    const postTransferPosition = projectedPosition(data, plan, record, now, {
+    const procurement = procurementByKey.get(`${record.medicineId}:${record.facilityName}`);
+    const needsReview = Boolean(procurement)
+      || assessment.stockoutRisk
+      || assessment.shortageUnits > 0
+      || safeTransferCoverageUnits > 0;
+    if (!needsReview) return [];
+
+    const confirmedTransfers = confirmedByPair.get(`${record.facilityId}:${record.medicineId}`) ?? [];
+    const usableStock = calculateCurrentUsableStock(record, assessment.forecastDailyDemand, now);
+    const postTransferPosition = projectedPosition(confirmedTransfers, medicineTransfers, record, now, {
       includeInboundTransfers: true,
       includeConfirmedIncoming: false
     });
@@ -297,33 +367,28 @@ export function createProcurementIntelligence(
       assessment.forecastDailyDemand,
       now
     );
-    const positionWithTransfers = projectedPosition(data, plan, record, now, {
-      includeInboundTransfers: true,
-      includeConfirmedIncoming: true
-    });
-    const positionWithoutInbound = projectedPosition(data, plan, record, now, {
-      includeInboundTransfers: false,
-      includeConfirmedIncoming: true
-    });
-    const procurement = plan.procurement.find((item) =>
-      item.medicineId === record.medicineId && item.facilityName === record.facilityName
-    );
-    const medicineOffers = supplierCatalog.filter((offer) => offer.medicineId === record.medicineId);
-    const needsReview = Boolean(procurement)
-      || assessment.stockoutRisk
-      || assessment.shortageUnits > 0
-      || safeTransferCoverageUnits > 0;
-    if (!needsReview) return [];
-
+    const positionWithTransfers = confirmedTransfers.length === 0
+      ? postTransferPosition
+      : projectedPosition(confirmedTransfers, medicineTransfers, record, now, {
+          includeInboundTransfers: true,
+          includeConfirmedIncoming: true
+        });
+    const medicineOffers = offersByMedicine.get(record.medicineId) ?? [];
     const evaluationHorizonDays = confirmedIncomingHorizonDays(record, medicineOffers);
     const evaluationHorizonDate = utcDay(now, evaluationHorizonDays);
-    const confirmedIncomingUnits = confirmedIncomingByDelivery(data, record, evaluationHorizonDate);
+    const confirmedIncomingUnits = confirmedIncomingByDelivery(confirmedTransfers, evaluationHorizonDate);
 
     const candidateNeeds = medicineOffers.map((offer) => {
       const supplierReorderPoint = Math.ceil(assessment.forecastDailyDemand * (offer.leadTimeDays + record.safetyStockDays));
       const leadTimeAdjustment = supplierReorderPoint - assessment.reorderPointUnits;
       const offerHorizonDate = utcDay(now, Math.max(record.leadTimeDays, offer.leadTimeDays));
-      const confirmedForOffer = confirmedIncomingByDelivery(data, record, offerHorizonDate);
+      const confirmedForOffer = confirmedIncomingForOffer(
+        confirmedTransfers,
+        offerHorizonDate,
+        assessment.predictedDaysToStockout,
+        offer.leadTimeDays,
+        now
+      );
       const netUnits = procurement
         ? Math.max(0, procurement.units + leadTimeAdjustment - confirmedForOffer)
         : Math.max(0, supplierReorderPoint - usableStock - transferVolumes.inbound + transferVolumes.outbound - confirmedForOffer);
@@ -334,9 +399,12 @@ export function createProcurementIntelligence(
       return { offer, netUnits, fallbackUnits };
     });
 
+    const netUnitsBySupplier = new Map(candidateNeeds.map((item) => [item.offer.supplierId, item.netUnits]));
+    const fallbackUnitsBySupplier = new Map(candidateNeeds.map((item) => [item.offer.supplierId, item.fallbackUnits]));
+
     const transferSuccessOptions = rankOffers(quoteDrafts(
-      candidateNeeds.map((item) => item.offer),
-      (offer) => candidateNeeds.find((item) => item.offer.supplierId === offer.supplierId)?.netUnits ?? 0,
+      medicineOffers,
+      (offer) => netUnitsBySupplier.get(offer.supplierId) ?? 0,
       assessment,
       positionWithTransfers,
       now
@@ -346,14 +414,21 @@ export function createProcurementIntelligence(
       ?? eligibleSuccessOptions[0]
       ?? null;
 
-    const contingencyOptions = safeTransferCoverageUnits > 0
+    const positionWithoutInbound = safeTransferCoverageUnits > 0
+      ? projectedPosition(confirmedTransfers, medicineTransfers, record, now, {
+          includeInboundTransfers: false,
+          includeConfirmedIncoming: true
+        })
+      : null;
+
+    const contingencyOptions = positionWithoutInbound
       ? rankOffers(quoteDrafts(
-        candidateNeeds.map((item) => item.offer),
-        (offer) => candidateNeeds.find((item) => item.offer.supplierId === offer.supplierId)?.fallbackUnits ?? 0,
-        assessment,
-        positionWithoutInbound,
-        now
-      ))
+          medicineOffers,
+          (offer) => fallbackUnitsBySupplier.get(offer.supplierId) ?? 0,
+          assessment,
+          positionWithoutInbound,
+          now
+        ))
       : [];
     const eligibleContingencyOptions = contingencyOptions.filter((option) => option.eligible);
     const fallbackSupplier = eligibleContingencyOptions.find((option) => option.arrivesBeforeStockout === true)
@@ -363,8 +438,11 @@ export function createProcurementIntelligence(
     const requiredPurchaseUnits = procurement?.units ?? 0;
     const transferCovers = safeTransferCoverageUnits > 0
       && candidateNeeds.some((item) => item.netUnits === 0 && item.fallbackUnits > 0);
+    const hasUncoveredPreStockoutNeed = assessment.predictedDaysToStockout !== null
+      && candidateNeeds.some((item) => item.offer.leadTimeDays < assessment.predictedDaysToStockout! && item.netUnits > 0);
     const confirmedCovers = !transferCovers
       && confirmedIncomingUnits > 0
+      && !hasUncoveredPreStockoutNeed
       && (candidateNeeds.every((item) => item.netUnits === 0)
         || (confirmedIncomingUnits >= requiredPurchaseUnits && candidateNeeds.some((item) => item.netUnits === 0)));
     const selectedSupplier = transferCovers || confirmedCovers ? null : selectedSuccessSupplier;
@@ -395,10 +473,12 @@ export function createProcurementIntelligence(
     const explanation = options?.crisisSummary
       ? `Crisis scenario (${options.crisisSummary}): ${baseExplanation}`
       : baseExplanation;
-    const fallback = deliveryRisk === "late"
-      ? `No eligible supplier can deliver before the ${assessment.predictedDaysToStockout?.toFixed(2) ?? "unknown"}-day stockout projection. Use a safe inter-facility transfer if available; otherwise seek an approved expedited local source and update the plan.`
-      : status === "transfer-preferred"
-        ? "If the safe transfer is delayed or rejected, place the conditional fallback quote only after recalculating the current stock gap and supplier lead time."
+    const fallback = status === "transfer-preferred"
+      ? fallbackSupplier?.deliveryRisk === "late"
+        ? `If the safe transfer is delayed or rejected, place the conditional fallback quote only after recalculating the current stock gap and supplier lead time. Note: the conditional fallback arrives after the ${assessment.predictedDaysToStockout?.toFixed(2) ?? "unknown"}-day stockout projection, so arrange an approved expedited source if the transfer fails.`
+        : "If the safe transfer is delayed or rejected, place the conditional fallback quote only after recalculating the current stock gap and supplier lead time."
+      : deliveryRisk === "late"
+        ? `No eligible supplier can deliver before the ${assessment.predictedDaysToStockout?.toFixed(2) ?? "unknown"}-day stockout projection. Use a safe inter-facility transfer if available; otherwise seek an approved expedited local source and update the plan.`
         : status === "no-eligible-supplier"
           ? "Do not inflate the order to satisfy MOQ. Seek an approved alternate supplier, consolidate a future order, or review safe network transfers."
           : "Recheck supplier availability and confirmed inbound dates before placing an order; recalculate if demand or expiry lots change.";

@@ -14,6 +14,7 @@ import type {
 import { generateCompetitionData, generateSyntheticData } from "../data/seed.js";
 import { generateSyntheticSupplierCatalog } from "../data/suppliers.js";
 import { runCrisisSimulation } from "./crisisSimulator.js";
+import { createDecisionBriefs } from "./decisionIntelligence.js";
 import { createProcurementIntelligence } from "./procurementIntelligence.js";
 import { createSupplyPlan } from "./supplyPlan.js";
 
@@ -804,4 +805,89 @@ test("26. No-disruption crisis mode matches baseline plan and baseline procureme
   assert.deepEqual(crisisResult.simulated, crisisResult.baseline);
   assert.deepEqual(crisisResult.procurementIntelligence, baselineProcurement);
   assert.equal(crisisResult.decisionBriefs.some((brief) => /Simulated crisis/i.test(brief.problem)), false);
+});
+
+test("27. Transfer-preferred fallback keeps transfer-preferred guidance even when conditional fallback supplier is late", () => {
+  const { items } = competitionContext();
+  const facilityAZ = items.find((item) => item.inventoryId === "inventory-facility-a-medicine-z");
+
+  assert.ok(facilityAZ);
+  assert.equal(facilityAZ.status, "transfer-preferred");
+  assert.equal(facilityAZ.safeTransferCoverageUnits, 60);
+  assert.equal(facilityAZ.fallbackSupplier?.deliveryRisk, "late");
+  assert.match(facilityAZ.fallback, /If the safe transfer is delayed or rejected/i);
+  assert.doesNotMatch(facilityAZ.fallback, /Use a safe inter-facility transfer if available/i);
+});
+
+test("28. Decision brief recommendedAction starts with a capital letter", () => {
+  const { data, plan, items } = competitionContext();
+  const transferBriefs = createDecisionBriefs(plan, { procurementIntelligence: items });
+  for (const brief of transferBriefs) {
+    assert.match(brief.recommendedAction, /^[A-Z]/, `Expected capitalized recommendedAction for ${brief.id}: ${brief.recommendedAction}`);
+  }
+
+  const purchaseOnlyData = buildScenarioData({ onHandUnits: 20, dailyDemand: 4, leadTimeDays: 7, safetyStockDays: 5 });
+  const purchaseOnlyPlan = createSupplyPlan(purchaseOnlyData, FIXED_NOW);
+  const purchaseOffers = [buildOffer({ supplierId: "fast", supplierName: "Fast Medical", leadTimeDays: 2, minimumOrderQuantity: 5 })];
+  const purchaseIntel = createProcurementIntelligence(purchaseOnlyData, purchaseOnlyPlan, purchaseOffers, FIXED_NOW);
+  const purchaseBriefs = createDecisionBriefs(purchaseOnlyPlan, { procurementIntelligence: purchaseIntel });
+  for (const brief of purchaseBriefs) {
+    assert.match(brief.recommendedAction, /^[A-Z]/, `Expected capitalized recommendedAction for ${brief.id}: ${brief.recommendedAction}`);
+  }
+  assert.equal(data.facilities.length, 3);
+});
+
+test("29. Confirmed incoming arriving after projected stockout does not suppress an on-time emergency supplier order", () => {
+  // 12 on hand at 4/day => stockout in 3.0 days. Facility lead=10, safety=5 => ROP=60 (required=48).
+  // Confirmed 60 units arrive on day 8 (after day-3 stockout); Fast supplier delivers in 2 days (before stockout).
+  const data = buildScenarioData({
+    onHandUnits: 12,
+    dailyDemand: 4,
+    leadTimeDays: 10,
+    safetyStockDays: 5,
+    confirmedIncomingTransfers: [{
+      id: "late-confirmed-1",
+      facilityId: "facility-a",
+      medicineId: "med-1",
+      expectedArrivalDate: isoDay(FIXED_NOW, 8),
+      batches: [{ id: "inc-late-1", quantity: 60, expiryDate: isoDay(FIXED_NOW, 180) }]
+    }]
+  });
+  const plan = createSupplyPlan(data, FIXED_NOW);
+  const offers: SupplierCatalogOffer[] = [
+    buildOffer({ supplierId: "fast", supplierName: "Fast Emergency", leadTimeDays: 2, minimumOrderQuantity: 5 }),
+    buildOffer({ supplierId: "slow", supplierName: "Slow Wholesale", leadTimeDays: 9, minimumOrderQuantity: 5 })
+  ];
+
+  const [decision] = createProcurementIntelligence(data, plan, offers, FIXED_NOW);
+  assert.ok(decision);
+  assert.equal(decision.confirmedIncomingUnits, 60);
+  assert.equal(decision.status, "purchase");
+  assert.equal(decision.selectedSupplier?.supplierId, "fast");
+  assert.equal(decision.recommendedPurchaseUnits, 16);
+});
+
+test("30. Effective order minimum enforces medicine packSize when higher than supplier MOQ without inflating quantities", () => {
+  // 24 on hand, 4/day, lead=4, safety=4 => ROP=32, need=8. PackSize=10, supplier MOQ=5.
+  // Should reject the 8-unit order rather than allowing a sub-pack order or inflating to 10.
+  const data = buildScenarioData({
+    onHandUnits: 24,
+    dailyDemand: 4,
+    leadTimeDays: 4,
+    safetyStockDays: 4,
+    packSize: 10
+  });
+  const plan = createSupplyPlan(data, FIXED_NOW);
+  const offers = [
+    buildOffer({ supplierId: "sub-pack-moq", supplierName: "Sub-Pack MOQ", leadTimeDays: 4, minimumOrderQuantity: 5 })
+  ];
+
+  const [decision] = createProcurementIntelligence(data, plan, offers, FIXED_NOW);
+  assert.ok(decision);
+  assert.equal(decision.requiredPurchaseUnits, 8);
+  assert.equal(decision.status, "no-eligible-supplier");
+  assert.equal(decision.recommendedPurchaseUnits, 0);
+  assert.equal(decision.supplierOptions[0]?.eligible, false);
+  assert.equal(decision.supplierOptions[0]?.purchaseQuantity, 8);
+  assert.match(decision.supplierOptions[0]?.exclusionReason ?? "", /pack size/i);
 });

@@ -45,10 +45,21 @@ function keyFor(facilityId: string, medicineId: string): string {
   return `${facilityId}:${medicineId}`;
 }
 
+let cachedMidnightMs: number | null = null;
+const cachedDayStrings = new Map<number, string>();
+
 function utcDay(now: Date, offset = 0): string {
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + offset * DAY_MS)
-    .toISOString()
-    .slice(0, 10);
+  const midnightMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  if (cachedMidnightMs !== midnightMs) {
+    cachedMidnightMs = midnightMs;
+    cachedDayStrings.clear();
+  }
+  let value = cachedDayStrings.get(offset);
+  if (value === undefined) {
+    value = new Date(midnightMs + offset * DAY_MS).toISOString().slice(0, 10);
+    if (offset >= -365 && offset <= 4000) cachedDayStrings.set(offset, value);
+  }
+  return value;
 }
 
 function daysUntil(date: string, now: Date): number {
@@ -220,22 +231,27 @@ export function calculateBatchExpiryAssessments(
     }
   }
 
-  return orderedBatches.map((batch) => outcomes.get(batch.id)!).filter(Boolean);
+  return orderedBatches.flatMap((batch) => {
+    const outcome = outcomes.get(batch.id);
+    return outcome ? [outcome] : [];
+  });
 }
 
 function makeAssessment(
   record: InventoryRecord,
   history: ConsumptionRecord[],
-  now: Date
+  now: Date,
+  precomputedForecast?: DemandForecast,
+  precomputedBatchAssessments?: BatchExpiryAssessment[]
 ): InventoryAssessment {
-  const forecast = calculateDemandForecast(history);
+  const forecast = precomputedForecast ?? calculateDemandForecast(history);
   const demand = forecast.selected;
   const daysToStockout = estimateStockoutDays(record, demand, now);
   const availableNow = projectedStockAtDays(record, 0, demand, now);
   const safetyStockUnits = Math.ceil(demand * record.safetyStockDays);
   const reorderPointUnits = Math.ceil(demand * (record.leadTimeDays + record.safetyStockDays));
   const stockoutRisk = daysToStockout !== null && daysToStockout <= record.leadTimeDays;
-  const expiryUnits = calculateBatchExpiryAssessments(record, demand, now)
+  const expiryUnits = (precomputedBatchAssessments ?? calculateBatchExpiryAssessments(record, demand, now))
     .reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
   const expiryRisk = expiryUnits > 0;
   const daysOfSupply = daysToStockout === null ? null : rounded(daysToStockout);
@@ -325,8 +341,9 @@ function allocateBatches(
 
 function buildCandidates(
   data: SyntheticSupplyData,
-  histories: Map<string, ConsumptionRecord[]>,
-  assessments: Map<string, InventoryAssessment>,
+  forecasts: ReadonlyMap<string, DemandForecast>,
+  assessments: ReadonlyMap<string, InventoryAssessment>,
+  routesByPair: ReadonlyMap<string, TransportRoute>,
   now: Date
 ): TransferCandidate[] {
   const candidates: TransferCandidate[] = [];
@@ -334,19 +351,15 @@ function buildCandidates(
   for (const destination of data.inventory) {
     const destinationAssessment = assessments.get(destination.id);
     if (!destinationAssessment || destinationAssessment.predictedDaysToStockout === null) continue;
-    const destinationHistory = histories.get(keyFor(destination.facilityId, destination.medicineId)) ?? [];
+    const destinationDemand = forecasts.get(keyFor(destination.facilityId, destination.medicineId))?.selected ?? 0;
 
     for (const source of data.inventory) {
       if (source.medicineId !== destination.medicineId || source.facilityId === destination.facilityId) continue;
-      const route = data.routes.find((item) =>
-        item.fromFacilityId === source.facilityId && item.toFacilityId === destination.facilityId
-      );
+      const route = routesByPair.get(keyFor(source.facilityId, destination.facilityId));
       if (!route?.available || !route.supportedStorageTypes.includes(source.storageType)) continue;
       if (route.durationDays >= destinationAssessment.predictedDaysToStockout) continue;
 
-      const sourceHistory = histories.get(keyFor(source.facilityId, source.medicineId)) ?? [];
-      const sourceDemand = calculateDemandForecast(sourceHistory).selected;
-      const destinationDemand = calculateDemandForecast(destinationHistory).selected;
+      const sourceDemand = forecasts.get(keyFor(source.facilityId, source.medicineId))?.selected ?? 0;
       const destinationArrivalStock = projectedStockAtDays(destination, route.durationDays, destinationDemand, now);
       const requiredUnits = Math.max(0, Math.ceil(destinationAssessment.reorderPointUnits - destinationArrivalStock));
       if (requiredUnits <= 0) continue;
@@ -402,11 +415,12 @@ function buildCandidates(
 
 function proposeTransfers(
   data: SyntheticSupplyData,
-  histories: Map<string, ConsumptionRecord[]>,
-  assessments: Map<string, InventoryAssessment>,
+  forecasts: ReadonlyMap<string, DemandForecast>,
+  assessments: ReadonlyMap<string, InventoryAssessment>,
+  routesByPair: ReadonlyMap<string, TransportRoute>,
   now: Date
 ): TransferProposal[] {
-  const candidates = buildCandidates(data, histories, assessments, now);
+  const candidates = buildCandidates(data, forecasts, assessments, routesByPair, now);
   const remainingByBatch = new Map<string, number>();
   const outboundByInventory = new Map<string, number>();
   const inboundByInventory = new Map<string, number>();
@@ -513,7 +527,9 @@ function proposeTransfers(
 function assessTransferExpiryImpact(
   transfers: TransferProposal[],
   data: SyntheticSupplyData,
-  histories: Map<string, ConsumptionRecord[]>,
+  forecasts: ReadonlyMap<string, DemandForecast>,
+  inventoryByPair: ReadonlyMap<string, InventoryRecord>,
+  routesByPair: ReadonlyMap<string, TransportRoute>,
   batchExpiryAssessments: BatchExpiryAssessment[],
   now: Date
 ): TransferExpiryCheck[] {
@@ -524,16 +540,11 @@ function assessTransferExpiryImpact(
   const totalNetworkRiskBefore = batchExpiryAssessments.reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
 
   return transfers.flatMap((transfer) => {
-    const source = data.inventory.find((record) =>
-      record.facilityId === transfer.fromFacilityId && record.medicineId === transfer.medicineId
-    );
-    const destination = data.inventory.find((record) =>
-      record.facilityId === transfer.toFacilityId && record.medicineId === transfer.medicineId
-    );
+    const source = inventoryByPair.get(keyFor(transfer.fromFacilityId, transfer.medicineId));
+    const destination = inventoryByPair.get(keyFor(transfer.toFacilityId, transfer.medicineId));
     if (!source || !destination) return [];
 
-    const destinationHistory = histories.get(keyFor(destination.facilityId, destination.medicineId)) ?? [];
-    const destinationDemand = calculateDemandForecast(destinationHistory).selected;
+    const destinationDemand = forecasts.get(keyFor(destination.facilityId, destination.medicineId))?.selected ?? 0;
     const incomingIds = new Set(transfer.batchAllocations.map((_, index) => `incoming-${transfer.id}-${index}`));
     const destinationWithFullTransfer: InventoryRecord = {
       ...destination,
@@ -556,9 +567,7 @@ function assessTransferExpiryImpact(
     const recipientConsumptionCapacity = fullIncomingAssessments
       .filter((batch) => incomingIds.has(batch.batchId))
       .reduce((sum, batch) => sum + batch.expectedConsumptionBeforeExpiry, 0);
-    const route = data.routes.find((item) =>
-      item.fromFacilityId === transfer.fromFacilityId && item.toFacilityId === transfer.toFacilityId
-    );
+    const route = routesByPair.get(keyFor(transfer.fromFacilityId, transfer.toFacilityId));
     const donorSafetyCapacity = Math.max(0,
       transfer.donorProjectedAfterTransferUnits + transfer.units - transfer.donorSafetyStockUnits
     );
@@ -610,7 +619,7 @@ function assessTransferExpiryImpact(
       .filter((batch) => safeIncomingIds.has(batch.batchId))
       .reduce((sum, batch) => sum + batch.expectedConsumptionBeforeExpiry, 0);
     const recipientRiskAfter = recipientExpiryAfter.reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
-    const sourceDemand = calculateDemandForecast(histories.get(keyFor(source.facilityId, source.medicineId)) ?? []).selected;
+    const sourceDemand = forecasts.get(keyFor(source.facilityId, source.medicineId))?.selected ?? 0;
     const sourceRiskAfter = calculateBatchExpiryAssessments(sourceAfter, sourceDemand, now)
       .reduce((sum, batch) => sum + batch.unitsAtRisk, 0);
     const networkExpiryRiskAfter = data.inventory.reduce((sum, record) => {
@@ -652,28 +661,59 @@ function assessTransferExpiryImpact(
 
 export function createSupplyPlan(data: SyntheticSupplyData, now = new Date()): SupplyPlan {
   const histories = new Map<string, ConsumptionRecord[]>();
+  const historyDateSet = new Set<string>();
   for (const observation of data.consumption) {
+    historyDateSet.add(observation.date);
     const key = keyFor(observation.facilityId, observation.medicineId);
-    const history = histories.get(key) ?? [];
+    let history = histories.get(key);
+    if (!history) {
+      history = [];
+      histories.set(key, history);
+    }
     history.push(observation);
-    histories.set(key, history);
   }
 
-  const assessmentsArray = data.inventory.map((record) =>
-    makeAssessment(record, histories.get(keyFor(record.facilityId, record.medicineId)) ?? [], now)
-  );
+  const forecasts = new Map<string, DemandForecast>();
+  for (const [key, history] of histories) {
+    forecasts.set(key, calculateDemandForecast(history));
+  }
+
+  const inventoryById = new Map<string, InventoryRecord>();
+  const inventoryByPair = new Map<string, InventoryRecord>();
+  for (const record of data.inventory) {
+    inventoryById.set(record.id, record);
+    inventoryByPair.set(keyFor(record.facilityId, record.medicineId), record);
+  }
+
+  const routesByPair = new Map<string, TransportRoute>();
+  for (const route of data.routes) {
+    routesByPair.set(keyFor(route.fromFacilityId, route.toFacilityId), route);
+  }
+
+  const batchExpiryByInventory = new Map<string, BatchExpiryAssessment[]>();
+  const batchExpiryAssessments: BatchExpiryAssessment[] = [];
+  for (const record of data.inventory) {
+    const key = keyFor(record.facilityId, record.medicineId);
+    const items = calculateBatchExpiryAssessments(record, forecasts.get(key)?.selected ?? 0, now);
+    batchExpiryByInventory.set(record.id, items);
+    batchExpiryAssessments.push(...items);
+  }
+
+  const assessmentsArray = data.inventory.map((record) => {
+    const key = keyFor(record.facilityId, record.medicineId);
+    return makeAssessment(record, histories.get(key) ?? [], now, forecasts.get(key), batchExpiryByInventory.get(record.id));
+  });
   const assessments = new Map(assessmentsArray.map((assessment) => [assessment.inventoryId, assessment]));
-  const batchExpiryAssessments = data.inventory.flatMap((record) =>
-    calculateBatchExpiryAssessments(
-      record,
-      histories.get(keyFor(record.facilityId, record.medicineId))
-        ? calculateDemandForecast(histories.get(keyFor(record.facilityId, record.medicineId))!).selected
-        : 0,
-      now
-    )
+  const transfers = proposeTransfers(data, forecasts, assessments, routesByPair, now);
+  const transferExpiryChecks = assessTransferExpiryImpact(
+    transfers,
+    data,
+    forecasts,
+    inventoryByPair,
+    routesByPair,
+    batchExpiryAssessments,
+    now
   );
-  const transfers = proposeTransfers(data, histories, assessments, now);
-  const transferExpiryChecks = assessTransferExpiryImpact(transfers, data, histories, batchExpiryAssessments, now);
   const expiryTransferOpportunities: ExpiryTransferOpportunity[] = transferExpiryChecks
     .filter((check) => check.reducesNetworkExpiryRisk && check.expirySafeRecommendedUnits > 0)
     .sort((left, right) => right.expiryRiskReductionUnits - left.expiryRiskReductionUnits
@@ -683,8 +723,8 @@ export function createSupplyPlan(data: SyntheticSupplyData, now = new Date()): S
   const outboundByInventory = new Map<string, number>();
 
   for (const transfer of transfers) {
-    const destination = data.inventory.find((record) => record.id === `inventory-${transfer.toFacilityId}-${transfer.medicineId}`);
-    const source = data.inventory.find((record) => record.id === `inventory-${transfer.fromFacilityId}-${transfer.medicineId}`);
+    const destination = inventoryById.get(`inventory-${transfer.toFacilityId}-${transfer.medicineId}`);
+    const source = inventoryById.get(`inventory-${transfer.fromFacilityId}-${transfer.medicineId}`);
     if (destination) inboundByInventory.set(destination.id, (inboundByInventory.get(destination.id) ?? 0) + transfer.units);
     if (source) outboundByInventory.set(source.id, (outboundByInventory.get(source.id) ?? 0) + transfer.units);
   }
@@ -707,8 +747,7 @@ export function createSupplyPlan(data: SyntheticSupplyData, now = new Date()): S
     }];
   });
 
-  const historyDates = data.consumption.map((record) => record.date).sort();
-  const historyDays = new Set(historyDates).size;
+  const historyDays = historyDateSet.size;
 
   return {
     generatedAt: now.toISOString(),

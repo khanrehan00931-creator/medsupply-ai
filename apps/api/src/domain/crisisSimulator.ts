@@ -77,41 +77,52 @@ function redistributeClosedFacilityDemand(
 }
 
 function applyScenario(data: SyntheticSupplyData, scenario: CrisisScenario): SyntheticSupplyData {
-  let consumption = data.consumption.map((record) => ({
-    ...record,
-    units: record.units * (1 + scenario.demandIncreasePercent / 100)
-  }));
+  const demandMultiplier = 1 + scenario.demandIncreasePercent / 100;
+  let consumption = scenario.demandIncreasePercent === 0
+    ? data.consumption
+    : data.consumption.map((record) => ({
+        ...record,
+        units: record.units * demandMultiplier
+      }));
 
-  const inventory = data.inventory.map((record) => {
-    const batches = reduceBatches(record, scenario.inventoryReductionPercent);
-    const onHandUnits = scenario.inventoryReductionPercent === 0
-      ? record.onHandUnits
-      : batches.reduce((sum, batch) => sum + batch.quantity, 0);
-    const closed = record.facilityId === scenario.closedFacilityId;
-    return {
-      ...record,
-      leadTimeDays: record.leadTimeDays + scenario.supplierDelayDays,
-      onHandUnits: closed ? 0 : onHandUnits,
-      batches: closed ? [] : batches
-    };
-  });
+  const inventory = scenario.inventoryReductionPercent === 0
+    && scenario.supplierDelayDays === 0
+    && scenario.closedFacilityId === null
+    ? data.inventory
+    : data.inventory.map((record) => {
+        const batches = reduceBatches(record, scenario.inventoryReductionPercent);
+        const onHandUnits = scenario.inventoryReductionPercent === 0
+          ? record.onHandUnits
+          : batches.reduce((sum, batch) => sum + batch.quantity, 0);
+        const closed = record.facilityId === scenario.closedFacilityId;
+        return {
+          ...record,
+          leadTimeDays: record.leadTimeDays + scenario.supplierDelayDays,
+          onHandUnits: closed ? 0 : onHandUnits,
+          batches: closed ? [] : batches
+        };
+      });
 
   if (scenario.closedFacilityId) {
     consumption = redistributeClosedFacilityDemand(consumption, scenario.closedFacilityId);
   }
 
-  const routes = data.routes.map((route) => ({
-    ...route,
-    durationDays: route.durationDays + (scenario.transportDisruption === "delayed" ? DELAYED_TRANSPORT_DAYS : 0),
-    available: route.available
-      && scenario.transportDisruption !== "blocked"
-      && route.fromFacilityId !== scenario.closedFacilityId
-      && route.toFacilityId !== scenario.closedFacilityId
-  }));
+  const routes = scenario.transportDisruption === "normal" && scenario.closedFacilityId === null
+    ? data.routes
+    : data.routes.map((route) => ({
+        ...route,
+        durationDays: route.durationDays + (scenario.transportDisruption === "delayed" ? DELAYED_TRANSPORT_DAYS : 0),
+        available: route.available
+          && scenario.transportDisruption !== "blocked"
+          && route.fromFacilityId !== scenario.closedFacilityId
+          && route.toFacilityId !== scenario.closedFacilityId
+      }));
 
-  const confirmedIncomingTransfers = (data.confirmedIncomingTransfers ?? []).filter(
-    (transfer) => transfer.facilityId !== scenario.closedFacilityId
-  );
+  const confirmedIncomingTransfers = scenario.closedFacilityId === null
+    ? (data.confirmedIncomingTransfers ?? [])
+    : (data.confirmedIncomingTransfers ?? []).filter(
+        (transfer) => transfer.facilityId !== scenario.closedFacilityId
+      );
 
   return { ...data, inventory, consumption, routes, confirmedIncomingTransfers };
 }
@@ -147,15 +158,27 @@ function scenarioDescription(scenario: CrisisScenario, data: SyntheticSupplyData
   return changes.length > 0 ? changes.join(", ") : "baseline conditions";
 }
 
+function isBaselineScenario(scenario: CrisisScenario): boolean {
+  return scenario.demandIncreasePercent === 0
+    && scenario.supplierDelayDays === 0
+    && scenario.inventoryReductionPercent === 0
+    && scenario.transportDisruption === "normal"
+    && scenario.closedFacilityId === null;
+}
+
 export function runCrisisSimulation(
   baselineData: SyntheticSupplyData,
   scenario: CrisisScenario,
   now = new Date(),
-  supplierCatalog?: SupplierCatalogOffer[]
+  supplierCatalog?: SupplierCatalogOffer[],
+  precomputedBaselinePlan?: SupplyPlan
 ): CrisisSimulationResult {
-  const baselinePlan = createSupplyPlan(baselineData, now);
-  const simulatedData = applyScenario(baselineData, scenario);
-  const simulatedPlan = createSupplyPlan(simulatedData, now);
+  const baselinePlan = precomputedBaselinePlan ?? createSupplyPlan(baselineData, now);
+  const noDisruption = isBaselineScenario(scenario);
+  const simulatedData = noDisruption ? baselineData : applyScenario(baselineData, scenario);
+  const simulatedPlan = noDisruption
+    ? (precomputedBaselinePlan ? { ...baselinePlan, generatedAt: now.toISOString() } : baselinePlan)
+    : createSupplyPlan(simulatedData, now);
   const baseCatalog = supplierCatalog ?? generateSyntheticSupplierCatalog(baselineData.medicines);
   const crisisCatalog = scenario.supplierDelayDays === 0
     ? baseCatalog

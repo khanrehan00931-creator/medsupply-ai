@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { DecisionBrief, DecisionKind } from "@medsupply/contracts";
 
 const kindLabels: Record<DecisionKind, string> = {
@@ -7,7 +8,7 @@ const kindLabels: Record<DecisionKind, string> = {
   procurement: "Procurement"
 };
 
-export function DecisionIntelligencePanel({
+export const DecisionIntelligencePanel = memo(function DecisionIntelligencePanel({
   decisions,
   variant = "baseline",
   scenarioLabel
@@ -60,4 +61,4 @@ export function DecisionIntelligencePanel({
       <div className="decision-disclaimer">Planner facts are calculated from current synthetic inventory, 28-day weighted demand, lot expiry, route constraints, and proposed transfers. Review recommendations before acting.</div>
     </section>
   );
-}
+});

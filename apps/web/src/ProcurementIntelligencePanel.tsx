@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { ProcurementDecisionStatus, ProcurementIntelligenceItem, ProcurementUrgency, RankedSupplierOption } from "@medsupply/contracts";
+import { formatCost, formatDays, formatUnits } from "./formatters.js";
 
 const statusLabels: Record<ProcurementDecisionStatus, string> = {
   purchase: "Purchase recommended",
@@ -17,24 +18,6 @@ const urgencyRank: Record<ProcurementUrgency, number> = {
 };
 
 const CRISIS_PREVIEW_LIMIT = 8;
-
-const numberFormat = new Intl.NumberFormat("en-US");
-const costFormat = new Intl.NumberFormat("en-US", {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2
-});
-
-function formatUnits(value: number): string {
-  return numberFormat.format(value);
-}
-
-function formatCost(value: number): string {
-  return costFormat.format(value);
-}
-
-function formatStockout(days: number | null): string {
-  return days === null ? "None projected" : `${days.toFixed(1)} days`;
-}
 
 function FallbackQuoteBox({ quote, hasActiveOrder }: { quote: RankedSupplierOption; hasActiveOrder: boolean }) {
   return (
@@ -55,7 +38,7 @@ function FallbackQuoteBox({ quote, hasActiveOrder }: { quote: RankedSupplierOpti
   );
 }
 
-export function ProcurementIntelligencePanel({
+export const ProcurementIntelligencePanel = memo(function ProcurementIntelligencePanel({
   decisions,
   variant = "baseline",
   scenarioLabel
@@ -66,21 +49,33 @@ export function ProcurementIntelligencePanel({
 }) {
   const [showAllCrisis, setShowAllCrisis] = useState(false);
   const isCrisis = variant === "crisis";
-  const orderedDecisions = isCrisis
-    ? [...decisions].sort((left, right) => {
-        const leftAction = left.status === "purchase" || left.status === "no-eligible-supplier" ? 0 : 1;
-        const rightAction = right.status === "purchase" || right.status === "no-eligible-supplier" ? 0 : 1;
-        return leftAction - rightAction
-          || urgencyRank[left.urgency] - urgencyRank[right.urgency]
-          || right.recommendedPurchaseUnits - left.recommendedPurchaseUnits;
-      })
-    : decisions;
-  const visibleDecisions = isCrisis && !showAllCrisis && orderedDecisions.length > CRISIS_PREVIEW_LIMIT
-    ? orderedDecisions.slice(0, CRISIS_PREVIEW_LIMIT)
-    : orderedDecisions;
-  const purchaseCount = decisions.filter((item) => item.status === "purchase").length;
-  const totalRecommendedUnits = decisions.reduce((sum, item) => sum + item.recommendedPurchaseUnits, 0);
-  const totalEstimatedCost = decisions.reduce((sum, item) => sum + (item.estimatedCost ?? 0), 0);
+  const orderedDecisions = useMemo(() => {
+    if (!isCrisis) return decisions;
+    return [...decisions].sort((left, right) => {
+      const leftAction = left.status === "purchase" || left.status === "no-eligible-supplier" ? 0 : 1;
+      const rightAction = right.status === "purchase" || right.status === "no-eligible-supplier" ? 0 : 1;
+      return leftAction - rightAction
+        || urgencyRank[left.urgency] - urgencyRank[right.urgency]
+        || right.recommendedPurchaseUnits - left.recommendedPurchaseUnits;
+    });
+  }, [decisions, isCrisis]);
+  const visibleDecisions = useMemo(
+    () => (isCrisis && !showAllCrisis && orderedDecisions.length > CRISIS_PREVIEW_LIMIT
+      ? orderedDecisions.slice(0, CRISIS_PREVIEW_LIMIT)
+      : orderedDecisions),
+    [isCrisis, orderedDecisions, showAllCrisis]
+  );
+  const { purchaseCount, totalRecommendedUnits, totalEstimatedCost } = useMemo(() => {
+    let purchases = 0;
+    let units = 0;
+    let cost = 0;
+    for (const item of decisions) {
+      if (item.status === "purchase") purchases += 1;
+      units += item.recommendedPurchaseUnits;
+      cost += item.estimatedCost ?? 0;
+    }
+    return { purchaseCount: purchases, totalRecommendedUnits: units, totalEstimatedCost: cost };
+  }, [decisions]);
   const sectionId = isCrisis ? "crisis-procurement" : "procurement";
   const headingId = isCrisis ? "crisis-procurement-heading" : "procurement-heading";
 
@@ -165,7 +160,7 @@ export function ProcurementIntelligencePanel({
                   </div>
                   <div>
                     <span>Predicted stockout</span>
-                    <strong>{formatStockout(item.predictedDaysToStockout)}</strong>
+                    <strong>{formatDays(item.predictedDaysToStockout, "None projected")}</strong>
                   </div>
                 </div>
 
@@ -320,11 +315,11 @@ export function ProcurementIntelligencePanel({
       )}
 
       <div className="app-simulation-note">
-        <span>i</span>
+        <span aria-hidden="true">i</span>
         <p>
           Simulated synthetic supplier catalog only (prices shown in simulated cost units). Quantities are never rounded up to MOQ; offers lacking availability, failing lead-time/shelf-life rules, or adding projected expiry exposure are excluded.
         </p>
       </div>
     </section>
   );
-}
+});

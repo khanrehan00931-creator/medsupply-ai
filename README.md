@@ -48,12 +48,15 @@ docs/
 ## Quick Start (Install, Run, Test, Build)
 
 ### Prerequisites
-- Node.js `24` or newer
+- Node.js `24.16.0` (pinned in `.node-version`) or newer
 - npm `11` or newer
 
 ### Environment Variables
 See `.env.example`:
-- `PORT`: API server port (default `4000`, bound to `127.0.0.1`).
+- `HOST`: API listening interface (`apps/api/src/server.ts`, defaults to `0.0.0.0`).
+- `PORT`: API listening port (`apps/api/src/server.ts`, validated `1..65535`, defaults to `4000`).
+- `CORS_ORIGIN`: Optional comma-separated list of allowed browser origins for CORS (`apps/api/src/app.ts`). Requests without an `Origin` header (local Vite proxy, server-to-server checks) are allowed; disallowed `OPTIONS` preflight requests return HTTP `403`, and disallowed cross-origin requests do not receive `Access-Control-Allow-Origin`.
+- `VITE_API_BASE_URL`: Optional Vite build-time API origin (`apps/web/src/api.ts`, trailing slashes trimmed). Leave unset in local dev to use the Vite `/api` proxy; set to the deployed API URL when hosting the frontend separately.
 - `DATABASE_URL`: Placeholder for planned MySQL 8 / Prisma integration (unused in the current in-memory simulation mode).
 
 ### Commands
@@ -63,9 +66,20 @@ npm run dev
 ```
 
 - Frontend Vite dev server normally opens at `http://127.0.0.1:5173` (or the next free port if `5173` is busy) and proxies `/api` requests to `http://127.0.0.1:4000`.
-- Run API domain tests: `npm test` (executes `tsx --test src/domain/supplyPlan.test.ts src/domain/procurementIntelligence.test.ts`).
-- Run production builds and TypeScript checks: `npm run build` (compiles `@medsupply/api` via `tsc` and validates/bundles `@medsupply/web` via `tsc --noEmit` + `vite build`).
-- Run full test + build check: `npm run check`.
+- Run API & HTTP test suite (`62` tests): `npm test` (executes `tsx --test src/app.test.ts src/domain/supplyPlan.test.ts src/domain/procurementIntelligence.test.ts`). Note: restricted sandboxes that block loopback TCP (`127.0.0.1`) will fail the `6` Express HTTP integration tests with `EACCES` while all `56` domain tests pass; in a standard environment all `62/62` tests pass.
+- Run TypeScript checks across API & Web: `npx tsc -p apps/api/tsconfig.json --noEmit` and `npx tsc -p apps/web/tsconfig.json --noEmit`.
+- Run production builds: `npm run build` (compiles `@medsupply/api` via `tsc` into `apps/api/dist/` and validates/bundles `@medsupply/web` via `tsc --noEmit` + `vite build` into `apps/web/dist/`).
+- Run full test + build verification: `npm run check`.
+
+### Free-Tier Deployment (Render + Netlify)
+- **Backend API (Render Web Service)**:
+  - Build command: `npm install && npm run build`
+  - Start command: `npm run start --workspace @medsupply/api` (runs `node dist/server.js`)
+  - Environment variables: `CORS_ORIGIN=https://<your-netlify-site>.netlify.app` (`HOST=0.0.0.0` and `PORT` are handled automatically).
+- **Frontend UI (Netlify Static Site)**:
+  - Build command: `npm run build --workspace @medsupply/web`
+  - Publish directory: `apps/web/dist`
+  - Environment variable: `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`
 
 ---
 
@@ -84,9 +98,9 @@ npm run dev
 
 ### 3. Procurement Intelligence 2.0
 - Evaluates three synthetic suppliers per medicine (`Northstar Medical Supply`, `CivicCare Distribution`, `Community Health Wholesale`) using simulated price factors, base lead times, pack-adjusted MOQs, stock availability, reliability percentages, and post-delivery shelf life.
-- Computes supplier-specific reorder points (`Math.ceil(demand * (offer.leadTimeDays + safetyStockDays))`) and subtracts confirmed incoming stock arriving within an explicit replenishment horizon (`Math.max(record.leadTimeDays, maxOfferLeadTime)` for item reporting; `Math.max(record.leadTimeDays, offer.leadTimeDays)` per offer), independently of supplier selection.
-- Evaluates **transfer-success** (`netUnits` on the projected post-transfer position) and **transfer-failure contingency** (`fallbackUnits` with proposed inbound transfers removed) independently. Contingency quantities (`fallbackSupplier`) are clearly labeled conditional and are **never** added to `recommendedPurchaseUnits` or `estimatedCost`.
-- Rejects offers that fail MOQ (never inflates quantities to meet MOQ), lack available units, offer `<= 7` days post-delivery shelf life, or increase expiry risk anywhere across the projected inventory position. Eligible offers are prioritized by on-time arrival before stockout, then ranked (`60%` delivery suitability, `25%` reliability, `15%` price).
+- Computes supplier-specific reorder points (`Math.ceil(demand * (offer.leadTimeDays + safetyStockDays))`) and subtracts confirmed incoming stock arriving within the offer horizon (`Math.max(record.leadTimeDays, offer.leadTimeDays)`), independently of supplier selection. When a fast supplier can deliver before a projected immediate stockout, confirmed deliveries arriving *after* the projected stockout do not suppress the urgent pre-stockout purchase requirement.
+- Evaluates **transfer-success** (`netUnits` on the projected post-transfer position) and **transfer-failure contingency** (`fallbackUnits` with proposed inbound transfers removed) independently. Contingency quantities (`fallbackSupplier`) are clearly labeled conditional and are **never** added to `recommendedPurchaseUnits` or `estimatedCost`, and `transfer-preferred` fallback guidance preserves transfer-preferred actions even if the contingency supplier would arrive late.
+- Enforces `Math.max(MOQ, packSize)` as the minimum order floor without rounding up or inflating orders beyond the calculated requirement, and rejects offers lacking available units, offering `<= 7` days post-delivery shelf life, or increasing expiry risk anywhere across the projected inventory position. Eligible offers are prioritized by on-time arrival before stockout, then ranked (`60%` delivery suitability, `25%` reliability, `15%` price).
 
 ### 4. Crisis Simulation & Crisis-Aware Decision Briefs
 - Clones the selected dataset (`standard` or `competition`) in memory and applies demand growth (`0–60%`), supplier delivery delays (`0–7` days, applied once to facility lead times and crisis supplier offers), inventory reductions (`0–60%`), transport disruptions (`normal`, `delayed +3 days`, `blocked`), or facility closure (zeroes closed stock, disables its routes, excludes confirmed incoming transfers to the closed facility, and redistributes its historical demand proportionally to open facilities).
@@ -109,11 +123,12 @@ Switch to **Competition Demo Mode** at the top of the dashboard to load an isola
 
 ---
 
-## API Endpoints
+## API Endpoints & Security Controls
 
 - `GET /api/health` — Returns `{ "status": "ok", "mode": "simulated" }`.
-- `GET /api/v1/supply/plan?mode=standard|competition` — Generates the synthetic dataset (defaults to `standard`) and returns `SupplyPlanResponse` (`assessments`, `batchExpiryAssessments`, `transfers`, `transferExpiryChecks`, `expiryTransferOpportunities`, `procurement`, `datasetMode`, `decisionBriefs`, `forecastValidation`, `supplierCatalog`, `procurementIntelligence`).
-- `POST /api/v1/supply/crisis/simulate?mode=standard|competition` — Validates a `CrisisScenario` JSON body (`demandIncreasePercent`, `supplierDelayDays`, `inventoryReductionPercent`, `transportDisruption`, `closedFacilityId`) and returns `CrisisSimulationResult` (`generatedAt`, `scenario`, `summary`, `baseline`, `simulated`, `simulatedPlan`, `topRisks`, `procurementIntelligence`, `decisionBriefs`). Returns HTTP `400` JSON on malformed JSON or unsupported control values.
+- `GET /api/v1/supply/plan?mode=standard|competition` — Validates `mode` (`"standard"` default, `"competition"`, or HTTP `400` on invalid/array values), uses a UTC-date-keyed immutable (`deepFreeze`) baseline cache with fresh `generatedAt` timestamps, and returns `SupplyPlanResponse` (`assessments`, `batchExpiryAssessments`, `transfers`, `transferExpiryChecks`, `expiryTransferOpportunities`, `procurement`, `datasetMode`, `decisionBriefs`, `forecastValidation`, `supplierCatalog`, `procurementIntelligence`).
+- `POST /api/v1/supply/crisis/simulate?mode=standard|competition` — Validates `mode` (`400` if invalid) and strictly checks a `CrisisScenario` JSON object (`demandIncreasePercent`, `supplierDelayDays`, `inventoryReductionPercent`, `transportDisruption`, `closedFacilityId`), returning HTTP `400` JSON on unsupported keys/values or malformed JSON and HTTP `413` JSON above `16kb`. Returns `CrisisSimulationResult` reusing the cached baseline plan without mutating it.
+- **Security Headers & Proxy**: Disables `x-powered-by`, sets `app.set("trust proxy", 1)`, applies `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`, and omits stack traces on all `400`/`413`/`500` JSON errors.
 
 ---
 

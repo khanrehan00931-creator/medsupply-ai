@@ -29,6 +29,10 @@ function evidence(label: string, value: string): DecisionEvidence {
   return { label, value };
 }
 
+function capitalizeFirst(value: string): string {
+  return value.length > 0 ? `${value[0].toUpperCase()}${value.slice(1)}` : value;
+}
+
 function baselineStockoutDecision(
   plan: SupplyPlan,
   procurementIntelligence?: ProcurementIntelligenceItem[],
@@ -58,7 +62,7 @@ function baselineStockoutDecision(
     actionParts.push(`procure the planner-calculated ${procurement.units} residual units`);
   }
   const recommendedAction = actionParts.length > 0
-    ? `${actionParts.join(" and ")}.`
+    ? `${capitalizeFirst(actionParts.join(" and "))}.`
     : intel?.status === "no-eligible-supplier"
       ? "Escalate this position for an approved alternate supply source; no synthetic supplier offer satisfied MOQ, availability, and expiry checks."
       : "Escalate this position for an approved alternate supply source; no feasible transfer or purchase quantity was returned by the planner.";

@@ -26,10 +26,10 @@ Pure domain logic lives in `apps/api/src/domain/` decoupled from Express transpo
 
 ## Technology Stack
 
-- **Runtime**: Node.js 24 LTS, npm 11 workspaces
-- **Frontend**: React 19, TypeScript, Vite
-- **API**: Express 5, TypeScript, boundary validation + JSON error middleware
-- **Testing**: `tsx --test` (`node:test` + `node:assert/strict`) for domain and API tests
+- **Runtime**: Node.js 24.16.0 LTS (`.node-version`), npm 11 workspaces
+- **Frontend**: React 19, TypeScript, Vite (`apps/web/src/api.ts`, `formatters.ts`, memoized dashboard and panel views)
+- **API**: Express 5 (`HOST`/`PORT` binding, `CORS_ORIGIN` middleware, security headers, `16kb` JSON limit, strict query/body validation, immutable UTC-day baseline cache)
+- **Testing**: `tsx --test` (`node:test` + `node:assert/strict`) for HTTP integration (`app.test.ts`) and domain engines (`supplyPlan.test.ts`, `procurementIntelligence.test.ts`)
 - **Planned Persistence**: MySQL 8 with Prisma migrations and repository interfaces (not required or active in the current in-memory milestone)
 
 ---
@@ -53,11 +53,11 @@ Pure domain logic lives in `apps/api/src/domain/` decoupled from Express transpo
 ### 4. Procurement Intelligence 2.0 (`apps/api/src/domain/procurementIntelligence.ts`)
 - Evaluates positions requiring replenishment review (`procurement`, `stockoutRisk`, `shortageUnits > 0`, or inbound safe transfers).
 - Separates `currentUsableStockUnits` (before transfers/inbound) from `projectedPostTransferStockUnits` (after planned transfers only).
-- Evaluates confirmed incoming transfers independently of supplier selection over an explicit horizon (`Math.max(record.leadTimeDays, maxOfferLeadTime)` for item reporting; `Math.max(record.leadTimeDays, offer.leadTimeDays)` per offer) to prevent duplicate orders.
+- Evaluates confirmed incoming transfers independently of supplier selection over `Math.max(record.leadTimeDays, maxOfferLeadTime)` for reporting and `Math.max(record.leadTimeDays, offer.leadTimeDays)` per offer; if a fast supplier can deliver before a projected stockout, later confirmed deliveries arriving after stockout do not suppress the urgent order.
 - Runs two independent offer evaluations:
   - **Transfer-success (`netUnits`)**: Preserves planner `procurement.units` when present without double-subtracting inbound transfers, adjusted for supplier lead time (`supplierReorderPoint - reorderPointUnits`) minus confirmed incoming stock, checked against `positionWithTransfers`.
-  - **Transfer-failure contingency (`fallbackUnits`)**: Removes inbound transfer quantities and batches (`positionWithoutInbound`) when `safeTransferCoverageUnits > 0` to compute an independent conditional `fallbackSupplier` quote. Contingency quantities are never added to `recommendedPurchaseUnits` or `estimatedCost`.
-- Enforces MOQ non-inflation (`MOQ <= purchaseQuantity`), supplier stock availability, `> 7` shelf-life days after delivery, and full projected-position FEFO expiry safety (`expiryUnitsAtRisk` accounts for both the new batch and any displaced existing lots). Ranks eligible offers by on-time arrival before stockout, then `60%` delivery suitability, `25%` reliability, and `15%` price.
+  - **Transfer-failure contingency (`fallbackUnits`)**: Removes inbound transfer quantities and batches (`positionWithoutInbound`) when `safeTransferCoverageUnits > 0` to compute an independent conditional `fallbackSupplier` quote. Contingency quantities are never added to `recommendedPurchaseUnits` or `estimatedCost`, and `transfer-preferred` fallback guidance takes precedence over generic late-supplier text.
+- Enforces `Math.max(MOQ, packSize) <= purchaseQuantity` (never inflates quantities above calculated need), supplier stock availability, `> 7` shelf-life days after delivery, and full projected-position FEFO expiry safety (`expiryUnitsAtRisk` accounts for both the new batch and any displaced existing lots). Ranks eligible offers by on-time arrival before stockout, then `60%` delivery suitability, `25%` reliability, and `15%` price.
 
 ### 5. Decision Intelligence & Crisis Simulator (`decisionIntelligence.ts`, `crisisSimulator.ts`)
 - **Decision Intelligence**: Generates structured `DecisionBrief` cards (`stockout`, `expiry`, `redistribution`, `procurement`) with problem, evidence, recommended action, reasoning, expected impact, and fallback guidance. Accepts optional `procurementIntelligence` and `crisisSummary` context for crisis-aware briefs.
@@ -65,10 +65,10 @@ Pure domain logic lives in `apps/api/src/domain/` decoupled from Express transpo
 
 ---
 
-## API & Security Boundaries
+## API, Environment & Security Boundaries
 
 - `GET /api/health`: Process health check (`mode: "simulated"`).
-- `GET /api/v1/supply/plan`: Returns baseline `SupplyPlanResponse` for `standard` or `competition` mode.
-- `POST /api/v1/supply/crisis/simulate`: Validates `CrisisScenario` inputs at the boundary (`400` JSON on invalid/malformed payloads) and returns `CrisisSimulationResult`.
-- **Error handling**: Express JSON syntax and unexpected-error middleware return structured JSON errors without exposing stack traces.
+- `GET /api/v1/supply/plan`: Strictly validates `mode` (`"standard"` default or `"competition"`; `400` otherwise), serves a UTC-date-keyed `deepFreeze` baseline cache with live `generatedAt` timestamps, and returns `SupplyPlanResponse`.
+- `POST /api/v1/supply/crisis/simulate`: Validates `mode` (`400` if invalid) and strictly checks known `CrisisScenario` fields/values (`400` on unexpected keys, unsupported control values, or malformed JSON; `413` above `16kb`), reusing the immutable cached baseline plan when available.
+- **Security headers & CORS**: Disables `x-powered-by`, enables `app.set("trust proxy", 1)`, applies `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`, and honors comma-separated `CORS_ORIGIN` (frontend requests configure `VITE_API_BASE_URL`). Error middleware returns safe JSON without stack traces.
 - **Privacy & repository limits**: No real patient data, credentials, or `.env` files are stored. Source, docs, and lockfile remain well below the 10 MB repository limit; `node_modules`, `dist`, `.vite`, `.env*` (except `.env.example`), logs, and database/dataset artifacts are excluded via `.gitignore`.
